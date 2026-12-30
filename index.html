@@ -382,6 +382,7 @@
           </label>
           <span id="last-sync-time" class="text-xs text-slate-400">Última sincronização: nunca</span>
         </div>
+        <div id="sync-diag-line" class="text-[11px] px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-slate-600">Diagnóstico: aguardando sincronização.</div>
       </div>
 
       <!-- Couple Names & Preferences -->
@@ -700,7 +701,7 @@ function readSheet(name) {
     headers.forEach((h, i) => {
       let val = row[i];
       if (val instanceof Date) {
-        val = Utilities.formatDate(val, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+        val = Utilities.formatDate(val, Session.getScriptTimeZone(), h === 'mes' ? 'yyyy-MM' : 'yyyy-MM-dd');
       }
       obj[h] = val;
     });
@@ -858,6 +859,8 @@ function doPost(e) {
     let selectedPersonFilter = 'Todos';
     let txModalType = 'Despesa';
     let syncTimer = null;
+    let lastLocalWriteAt = 0;
+    let lastSyncDiag = 'Aguardando sincronização.';
     let confirmCallback = null;
 
     // Charts
@@ -888,8 +891,59 @@ function doPost(e) {
       } catch (e) {}
     }
 
+    function parseMoney(v) {
+      if (typeof v === 'number') return isFinite(v) ? v : 0;
+      const s = String(v || '').trim();
+      if (!s) return 0;
+      const cleaned = s.replace(/[R$\s]/g, '');
+      if (cleaned.includes(',') && cleaned.includes('.')) {
+        return parseFloat(cleaned.replace(/\./g, '').replace(',', '.')) || 0;
+      }
+      if (cleaned.includes(',')) {
+        return parseFloat(cleaned.replace(',', '.')) || 0;
+      }
+      return parseFloat(cleaned) || 0;
+    }
+
+    function normalizeDate(val) {
+      if (!val) return '';
+      const s = String(val).trim();
+      if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+      if (/^\d{2}\/\d{2}\/\d{4}/.test(s)) {
+        const [d, m, y] = s.slice(0, 10).split('/');
+        return `${y}-${m}-${d}`;
+      }
+      const parsed = Date.parse(s);
+      if (!isNaN(parsed)) {
+        const dt = new Date(parsed);
+        return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+      }
+      return s.slice(0, 10);
+    }
+
+    function normalizeMonth(mesVal, dateVal) {
+      const m = String(mesVal || '').trim();
+      if (/^\d{4}-\d{2}/.test(m)) return m.slice(0, 7);
+      const d = normalizeDate(dateVal);
+      if (/^\d{4}-\d{2}/.test(d)) return d.slice(0, 7);
+      const pm = Date.parse(m);
+      if (!isNaN(pm)) {
+        const dt = new Date(pm);
+        return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+      }
+      return currentMonth;
+    }
+
+    function normalizeKeys(obj) {
+      const out = {};
+      Object.keys(obj || {}).forEach(k => {
+        out[String(k).trim().toLowerCase()] = obj[k];
+      });
+      return out;
+    }
+
     function fmtBRL(v) {
-      const n = Number(v) || 0;
+      const n = parseMoney(v);
       return n.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
     }
 
@@ -1033,48 +1087,90 @@ function doPost(e) {
         if (!silent) showToast('Configure a URL do Google Apps Script na aba Planilha.', 'info');
         return;
       }
+      if (silent && Date.now() - lastLocalWriteAt < 15000) {
+        return;
+      }
       updateSyncUI(true);
       try {
         const res = await fetch(url + (url.includes('?') ? '&' : '?') + 't=' + Date.now());
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        const data = await res.json();
+        const text = await res.text();
+        let data;
+        try {
+          data = JSON.parse(text);
+        } catch (parseErr) {
+          throw new Error('A URL não retornou JSON. Verifique se a implantação está como "Qualquer pessoa".');
+        }
         if (!data.ok) throw new Error(data.error || 'Erro no script');
 
         if (Array.isArray(data.transactions)) {
-          state.transactions = data.transactions.map(t => ({
-            ...t,
-            valor: Number(t.valor) || 0,
-            data: String(t.data || '').slice(0, 10),
-            mes: String(t.mes || String(t.data || '').slice(0, 7))
-          }));
+          const remoteList = data.transactions
+            .map(normalizeKeys)
+            .filter(t => t && (t.id || t.descricao))
+            .map(t => {
+              const cleanDate = normalizeDate(t.data);
+              const cleanMes = normalizeMonth(t.mes, cleanDate);
+              const tipo = String(t.tipo || 'Despesa').trim();
+              return {
+                id: String(t.id || uid('L')).trim(),
+                data: cleanDate,
+                mes: cleanMes,
+                tipo,
+                categoria: String(t.categoria || 'Outros').trim(),
+                descricao: String(t.descricao || 'Sem descrição').trim(),
+                valor: parseMoney(t.valor),
+                pessoa: String(t.pessoa || 'Casal').trim(),
+                pagamento: String(t.pagamento || 'Pix').trim(),
+                status: String(t.status || (tipo === 'Rendimento' ? 'Recebido' : 'Pago')).trim(),
+                recorrente: String(t.recorrente || 'Único').trim(),
+                observacao: String(t.observacao || '').trim(),
+                atualizado_em: String(t.atualizado_em || '').trim()
+              };
+            });
+
+          // Proteção: mantém lançamentos criados localmente nos últimos 60s caso ainda estejam gravando na planilha
+          const now = Date.now();
+          const remoteIds = new Set(remoteList.map(r => r.id));
+          const pendingLocal = state.transactions.filter(t => t._localAt && (now - t._localAt < 60000) && !remoteIds.has(t.id));
+          state.transactions = [...remoteList, ...pendingLocal];
         }
         if (Array.isArray(data.categories) && data.categories.length) {
-          state.categories = data.categories.map(c => ({
-            ...c,
-            orcamento_mensal: Number(c.orcamento_mensal) || 0
+          state.categories = data.categories.map(normalizeKeys).filter(c => c.categoria).map(c => ({
+            tipo: String(c.tipo || 'Despesa').trim(),
+            categoria: String(c.categoria).trim(),
+            orcamento_mensal: parseMoney(c.orcamento_mensal),
+            cor: String(c.cor || '#64748b').trim()
           }));
         }
         if (Array.isArray(data.goals)) {
-          state.goals = data.goals.map(g => ({
-            ...g,
-            valor_alvo: Number(g.valor_alvo) || 0,
-            valor_atual: Number(g.valor_atual) || 0,
-            prazo: String(g.prazo || '').slice(0, 10)
+          state.goals = data.goals.map(normalizeKeys).filter(g => g.titulo).map(g => ({
+            id: String(g.id || uid('M')).trim(),
+            titulo: String(g.titulo).trim(),
+            valor_alvo: parseMoney(g.valor_alvo),
+            valor_atual: parseMoney(g.valor_atual),
+            prazo: normalizeDate(g.prazo),
+            responsavel: String(g.responsavel || 'Casal').trim()
           }));
         }
         if (Array.isArray(data.config)) {
-          data.config.forEach(row => {
-            if (row.chave === 'pessoa_1' && row.valor) state.config.person1 = String(row.valor);
-            if (row.chave === 'pessoa_2' && row.valor) state.config.person2 = String(row.valor);
+          data.config.map(normalizeKeys).forEach(row => {
+            if (row.chave === 'pessoa_1' && row.valor) state.config.person1 = String(row.valor).trim();
+            if (row.chave === 'pessoa_2' && row.valor) state.config.person2 = String(row.valor).trim();
             if (row.chave === 'meta_poupanca_pct' && row.valor !== '') state.config.savingsTargetPct = Number(row.valor) || 20;
           });
         }
+
+        const inMonth = getMonthTransactions(currentMonth, 'Todos').length;
+        lastSyncDiag = `OK: ${state.transactions.length} lançamento(s) na planilha (${inMonth} em ${fmtMonthShort(currentMonth)}).`;
         state.config.lastSync = new Date().toISOString();
         saveState();
         renderAll();
-        if (!silent) showToast('Sincronizado com o Google Planilhas!');
+        if (!silent) showToast(`Sincronizado! ${state.transactions.length} lançamento(s) carregados.`);
       } catch (err) {
-        if (!silent) showToast('Falha ao conectar à planilha. Verifique a URL e permissão.', 'error');
+        lastSyncDiag = `Erro: ${err.message || err}`;
+        const diagEl = document.getElementById('sync-diag-line');
+        if (diagEl) diagEl.textContent = lastSyncDiag;
+        if (!silent) showToast(lastSyncDiag, 'error');
       } finally {
         updateSyncUI(false);
       }
@@ -1083,6 +1179,7 @@ function doPost(e) {
     async function pushToSheets(payload) {
       const url = (state.config.scriptUrl || '').trim();
       if (!url) return;
+      lastLocalWriteAt = Date.now();
       try {
         await fetch(url, {
           method: 'POST',
@@ -1109,9 +1206,13 @@ function doPost(e) {
     function getMonthTransactions(ym = currentMonth, personFilter = selectedPersonFilter) {
       return state.transactions
         .filter(t => {
-          const m = t.mes || String(t.data || '').slice(0, 7);
+          const m = normalizeMonth(t.mes, t.data);
           if (m !== ym) return false;
-          if (personFilter !== 'Todos' && t.pessoa !== personFilter) return false;
+          if (personFilter !== 'Todos') {
+            const fp = personDisplay(personFilter).toLowerCase();
+            const tp = String(t.pessoa || 'Casal').trim().toLowerCase();
+            if (tp !== personFilter.toLowerCase() && tp !== fp) return false;
+          }
           return true;
         })
         .sort((a, b) => String(b.data).localeCompare(String(a.data)));
@@ -1571,6 +1672,8 @@ function doPost(e) {
       document.getElementById('input-person2').value = state.config.person2 || 'Esposa';
       document.getElementById('input-savings-target').value = state.config.savingsTargetPct ?? 20;
       document.getElementById('gas-code-block').textContent = GAS_CODE;
+      const diagEl = document.getElementById('sync-diag-line');
+      if (diagEl) diagEl.textContent = 'Diagnóstico: ' + lastSyncDiag;
     }
 
     // =========================================================================
@@ -1964,7 +2067,7 @@ function doPost(e) {
           if (idx >= 0) {
             state.transactions[idx] = {
               ...state.transactions[idx],
-              data, mes: data.slice(0, 7), tipo: txModalType, categoria, descricao, valor, pessoa, pagamento, status, observacao, atualizado_em: nowIso
+              data, mes: data.slice(0, 7), tipo: txModalType, categoria, descricao, valor, pessoa, pagamento, status, observacao, atualizado_em: nowIso, _localAt: Date.now()
             };
             pushToSheets({ action: 'saveTx', item: state.transactions[idx] });
           }
@@ -1996,6 +2099,8 @@ function doPost(e) {
               descricao, valor, pessoa, pagamento, status, recorrente: 'Único', observacao, atualizado_em: nowIso
             });
           }
+          const nowMs = Date.now();
+          created.forEach(c => { c._localAt = nowMs; });
           state.transactions.push(...created);
           pushToSheets({ action: 'saveTx', items: created });
           showToast(created.length > 1 ? `${created.length} lançamentos criados!` : 'Lançamento salvo!');
